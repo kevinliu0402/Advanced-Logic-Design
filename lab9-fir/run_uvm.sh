@@ -10,6 +10,11 @@ OUT="${TMPDIR:-/tmp}/kl3755_uvm/fir"
 rm -rf "$OUT"
 mkdir -p "$OUT"
 
+# C++ reference model, called from the scoreboard through DPI-C. VCS builds
+# it with make, which cannot handle spaces in paths, so compile a copy.
+mkdir -p "$OUT/dpi"
+cp "${ROOT}/dpi/fir_ref_model.cpp" "${ROOT}/dpi/fir_ref_model.h" "$OUT/dpi/"
+
 cd "$OUT"
 COV_OPTS=()
 SIM_COV=()
@@ -22,6 +27,7 @@ vcs -sverilog -full64 ${COV_OPTS[@]+"${COV_OPTS[@]}"} \
     -ntb_opts uvm-1.2 \
     -timescale=1ns/1ps \
     -assert enable_hier \
+    "${ROOT}/dpi/fir_ref_dpi_pkg.sv" \
     "${ROOT}/rtl/fir_core.v" \
     "${ROOT}/rtl/fir_alu.v" \
     "${ROOT}/rtl/cmem.v" \
@@ -30,6 +36,8 @@ vcs -sverilog -full64 ${COV_OPTS[@]+"${COV_OPTS[@]}"} \
     "${ROOT}/rtl/fir_pmu.v" \
     "${ROOT}/sva/fir_core_sva.sv" \
     "${ROOT}/uvm/tb_fir_uvm.sv" \
+    "$OUT/dpi/fir_ref_model.cpp" \
+    -CFLAGS "-std=c++11 -I$OUT/dpi" \
     -o simv
 ./simv +UVM_VERBOSITY=UVM_LOW -assert finish_maxfail=1 ${SIM_COV[@]+"${SIM_COV[@]}"} | tee sim.log
 grep -q "UVM PASS fir" sim.log

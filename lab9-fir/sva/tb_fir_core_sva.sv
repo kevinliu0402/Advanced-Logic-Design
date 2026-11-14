@@ -9,6 +9,8 @@
 `timescale 1ns/1ps
 
 module tb_fir_core_sva;
+    import fir_ref_dpi_pkg::*;
+
     localparam DATA_WIDTH = 16;
     localparam ACC_WIDTH  = 32;
     localparam NUM_TAPS   = 64;
@@ -36,6 +38,54 @@ module tb_fir_core_sva;
     always #5 clk = ~clk;
 
     int seed = 32'h4823;
+
+    // -----------------------------------------------------------------------
+    // Second, independent reference: the C++ model in dpi/fir_ref_model.cpp,
+    // called through DPI-C. fir_core_sva.sv already compares every output
+    // against its SystemVerilog model; this compares the same outputs against
+    // C++, so a mistake shared by the RTL and one model still shows up.
+    // -----------------------------------------------------------------------
+    logic [DATA_WIDTH-1:0] dpi_expect_q[$];
+    bit                    dpi_check_q [$];
+    int                    n_dpi_checked;
+
+    always @(posedge clk or negedge rstn) begin
+        if (!rstn) begin
+            fir_ref_reset();
+            dpi_expect_q.delete();
+            dpi_check_q.delete();
+        end else begin
+            if (coeff_we)
+                fir_ref_set_coeff(int'(coeff_addr), int'(coeff_data));
+            if (sample_valid && sample_ready) begin
+                dpi_expect_q.push_back(DATA_WIDTH'(fir_ref_push(int'(sample_in))));
+                dpi_check_q.push_back(fir_ref_primed() != 0);
+            end
+            if (output_valid) begin
+                if (dpi_expect_q.size() == 0)
+                    $fatal(1, "DPI: output with no sample outstanding");
+                if (dpi_check_q[0]) begin
+                    if (filter_out !== dpi_expect_q[0])
+                        $fatal(1, "DPI: FIR mismatch vs C++ model: got %h expected %h",
+                               filter_out, dpi_expect_q[0]);
+                    n_dpi_checked++;
+                end
+                void'(dpi_expect_q.pop_front());
+                void'(dpi_check_q.pop_front());
+            end
+        end
+    end
+
+    // -----------------------------------------------------------------------
+    // Coverage closure: which FSM states a reset interrupted. The flops reset
+    // with nonblocking assignments, so the old state is still visible here.
+    // -----------------------------------------------------------------------
+    bit cov_reset_in_store;   // fir_core STORE -> IDLE on reset
+    bit cov_reset_in_wake;    // fir_pmu  WAKE  -> OFF  on reset
+    always @(negedge rstn) begin
+        if (dut.state == 2'd1)       cov_reset_in_store = 1'b1;
+        if (dut.u_pmu.state == 2'd1) cov_reset_in_wake  = 1'b1;
+    end
 
     // Accepted-sample count, read from the checker so the tb does not need
     // to re-derive the handshake.
@@ -148,6 +198,26 @@ module tb_fir_core_sva;
         send(NUM_TAPS + 40, 2, 70);
         drain();
 
+        // Phase 5 (coverage closure): reset while the core waits in STORE for
+        // the MAC power domain to wake (fir_core STORE, fir_pmu WAKE). These
+        // were the two FSM arcs VCS reported as never taken. Wait for the
+        // idle timeout to switch PD_MAC off first, so the next sample has to
+        // wake it.
+        repeat (200) begin
+            if (dut.u_pmu.state == 2'd0) break;
+            @(negedge clk);
+        end
+        if (dut.u_pmu.state != 2'd0)
+            $fatal(1, "phase 5 expected PD_MAC to switch off while idle");
+        send(1, 2, 100);
+        while (dut.state != 2'd1) @(negedge clk);
+        if (dut.u_pmu.state != 2'd1)
+            $fatal(1, "phase 5 expected PD_MAC to be waking while the core is in STORE");
+        do_reset(3);
+        // The sample in STORE is dropped; the core must recover cleanly.
+        send(NUM_TAPS + 8, 2, 100);
+        drain();
+
         if (!dut.u_fir_core_sva.cov_back_to_back)
             $fatal(1, "cover: no back-to-back samples");
         if (!dut.u_fir_core_sva.cov_ptr_wrap)
@@ -160,10 +230,17 @@ module tb_fir_core_sva;
             $fatal(1, "cover: MAC power domain was never shut down");
         if (!dut.u_fir_core_sva.cov_wake_accept)
             $fatal(1, "cover: no sample accepted while PD_MAC was off");
+        if (!cov_reset_in_store)
+            $fatal(1, "cover: no reset while the core was in STORE");
+        if (!cov_reset_in_wake)
+            $fatal(1, "cover: no reset while PD_MAC was waking");
         if (dut.u_fir_core_sva.n_checked < 300)
             $fatal(1, "golden model compared only %0d outputs", dut.u_fir_core_sva.n_checked);
+        if (n_dpi_checked != dut.u_fir_core_sva.n_checked)
+            $fatal(1, "C++ model checked %0d outputs, SV model %0d",
+                   n_dpi_checked, dut.u_fir_core_sva.n_checked);
 
-        $display("SVA PASS fir_core: %0d outputs checked against the golden model",
+        $display("SVA PASS fir_core: %0d outputs checked against the SV golden model and the C++ model (DPI-C)",
                  dut.u_fir_core_sva.n_checked);
         $finish;
     end

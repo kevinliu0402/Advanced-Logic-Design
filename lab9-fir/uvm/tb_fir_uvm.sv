@@ -5,17 +5,23 @@
 // Pieces:
 //   fir_item          one coefficient write, one input sample, a reset, or
 //                     (from the monitor) one filter output
-//   fir_coeff_seq     loads all 64 taps: triangular window or random signed
+//   fir_coeff_seq     loads all 64 taps: triangular window, its negation, or
+//                     random signed
 //   fir_sample_seq    zeros, an impulse, or random samples with corner values
 //   fir_reset_seq     pulses rstn in the middle of a run
 //   fir_driver        drives on the falling edge; waits for sample_ready and
 //                     only writes coefficients while the core is idle
 //   fir_monitor       samples through a clocking block and publishes
-//                     coefficient writes, accepted samples, outputs, resets
-//   fir_scoreboard    reference FIR model; compares every output once the
-//                     sample buffer has been filled since the last reset
-//   fir_coverage      covergroups on sample, coefficient, and output values
-//   fir_uvm_test      the same four phases as sva/tb_fir_core_sva.sv
+//                     coefficient writes, accepted samples, outputs, and
+//                     resets (with the FSM states each reset interrupted)
+//   fir_scoreboard    C++ reference model (dpi/fir_ref_model.cpp, via DPI-C)
+//                     compares every output once the sample buffer has been
+//                     filled since the last reset; an independent
+//                     SystemVerilog model must agree with the C++ one
+//   fir_coverage      covergroups on samples, coefficients, outputs, and the
+//                     states resets interrupt; the test requires 100%
+//   fir_uvm_test      the phases of sva/tb_fir_core_sva.sv plus coverage
+//                     closure phases
 
 `timescale 1ns/1ps
 
@@ -30,6 +36,11 @@ interface fir_if (input logic clk);
     logic [5:0]  coeff_addr;
     logic        coeff_we;
     logic        busy;
+
+    // White-box probes, driven from tb_fir_uvm. Only the monitor's reset
+    // coverage reads them; the driver and scoreboard use ports only.
+    logic [1:0]  core_state;   // fir_core: IDLE STORE COMPUTE OUTPUT
+    logic [1:0]  pmu_state;    // fir_pmu:  OFF  WAKE  ON      SLEEP
 
     // The monitor reads through this so it always sees the values the DUT
     // sampled on that edge, never the values the edge produced.
@@ -49,6 +60,7 @@ endinterface
 
 import uvm_pkg::*;
 `include "uvm_macros.svh"
+import fir_ref_dpi_pkg::*;
 
 typedef enum {FIR_COEFF, FIR_SAMPLE, FIR_RESET, FIR_OUTPUT} fir_kind_e;
 
@@ -57,6 +69,10 @@ class fir_item extends uvm_sequence_item;
     rand bit [5:0]    addr;   // coefficient address
     rand bit [15:0]   data;   // coefficient, sample, or filter output
     rand int unsigned idle;   // IDLE cycles to wait before offering a sample
+    // FIR_RESET from the monitor: FSM states the reset interrupted.
+    bit               states_known;
+    bit        [1:0]  core_state;
+    bit        [1:0]  pmu_state;
 
     // Hit the Q1.15 corners far more often than uniform random would.
     constraint c_data {
@@ -77,6 +93,8 @@ class fir_item extends uvm_sequence_item;
         `uvm_field_int(addr, UVM_ALL_ON)
         `uvm_field_int(data, UVM_ALL_ON)
         `uvm_field_int(idle, UVM_ALL_ON | UVM_DEC)
+        `uvm_field_int(core_state, UVM_ALL_ON)
+        `uvm_field_int(pmu_state,  UVM_ALL_ON)
     `uvm_object_utils_end
 
     function new(string name = "fir_item");
@@ -96,7 +114,10 @@ endclass
 // ---------------------------------------------------------------------------
 class fir_coeff_seq extends uvm_sequence #(fir_item);
     `uvm_object_utils(fir_coeff_seq)
-    bit random_taps;
+    // NEG_TRIANGLE puts a negative tap at every address, including the
+    // first and last, which random taps reach only by chance.
+    typedef enum {TRIANGLE, NEG_TRIANGLE, RANDOM} mode_e;
+    mode_e mode = TRIANGLE;
     function new(string name = "fir_coeff_seq");
         super.new(name);
     endfunction
@@ -107,8 +128,10 @@ class fir_coeff_seq extends uvm_sequence #(fir_item);
             if (!tr.randomize() with { kind == FIR_COEFF; addr == i; })
                 `uvm_fatal("RAND", "coefficient item failed to randomize")
             // Same triangular window as tb/tb_fir_core.v.
-            if (!random_taps)
+            if (mode != RANDOM)
                 tr.data = (i < 32) ? 16'((i + 1) * 128) : 16'((64 - i) * 128);
+            if (mode == NEG_TRIANGLE)
+                tr.data = -tr.data;
             finish_item(tr);
         end
     endtask
@@ -252,26 +275,42 @@ class fir_monitor extends uvm_monitor;
             `uvm_fatal("NOVIF", "fir_if was not passed to the monitor")
     endfunction
 
-    function void publish(fir_kind_e kind, bit [5:0] addr, bit [15:0] data);
+    function fir_item make(fir_kind_e kind, bit [5:0] addr, bit [15:0] data);
         fir_item tr = fir_item::type_id::create("tr");
         tr.kind = kind;
         tr.addr = addr;
         tr.data = data;
         tr.idle = 0;
-        ap.write(tr);
+        return tr;
     endfunction
 
+    function void publish(fir_kind_e kind, bit [5:0] addr, bit [15:0] data);
+        ap.write(make(kind, addr, data));
+    endfunction
+
+    // Resets are published on the falling edge of rstn. The DUT's flops reset
+    // with nonblocking assignments, so the interrupted states are still
+    // visible here. At power-on they are X and are flagged as unknown.
+    task watch_reset();
+        forever begin
+            fir_item tr;
+            @(negedge vif.rstn);
+            tr = make(FIR_RESET, '0, '0);
+            tr.states_known = !$isunknown({vif.core_state, vif.pmu_state});
+            tr.core_state   = vif.core_state;
+            tr.pmu_state    = vif.pmu_state;
+            ap.write(tr);
+        end
+    endtask
+
     task run_phase(uvm_phase phase);
-        bit was_in_reset = 1'b0;
+        fork
+            watch_reset();
+        join_none
         forever begin
             @(vif.mon_cb);
-            if (!vif.mon_cb.rstn) begin
-                if (!was_in_reset)
-                    publish(FIR_RESET, '0, '0);
-                was_in_reset = 1'b1;
+            if (!vif.mon_cb.rstn)
                 continue;
-            end
-            was_in_reset = 1'b0;
             // Coefficient first: a write and an accept can share an edge,
             // and the RTL uses the new tap for that sample.
             if (vif.mon_cb.coeff_we)
@@ -306,6 +345,11 @@ endclass
 // Scoreboard: y[n] = sum_{k=0}^{63} c[k] * x[n-k], 32-bit wrapping
 // accumulator, Q2.30 -> Q1.15 by taking acc[30:15] (same as the RTL).
 //
+// The expected value comes from the C++ model in dpi/fir_ref_model.cpp,
+// called through DPI-C. A second model written in SystemVerilog runs beside
+// it, and the two must agree on every sample, so a bug in either model shows
+// up as a MODEL error rather than as a silent false pass.
+//
 // The sample buffer is not reset, so after any reset the first 63 outputs
 // depend on what was left in it. Those are counted but not compared.
 // ---------------------------------------------------------------------------
@@ -313,20 +357,22 @@ class fir_scoreboard extends uvm_scoreboard;
     `uvm_component_utils(fir_scoreboard)
     uvm_analysis_imp #(fir_item, fir_scoreboard) imp;
 
+    // SystemVerilog cross-check model.
     bit signed [15:0] coeff [64];
     bit signed [15:0] hist  [64];   // hist[0] is the newest sample
     int unsigned      n_since_reset;
+
     bit        [15:0] expect_q[$];
     bit               check_q [$];
 
-    int unsigned n_sample, n_output, n_checked, n_skipped, n_mismatch;
+    int unsigned n_sample, n_output, n_checked, n_skipped, n_mismatch, n_model_mismatch;
 
     function new(string name, uvm_component parent);
         super.new(name, parent);
         imp = new("imp", this);
     endfunction
 
-    function bit [15:0] golden();
+    function bit [15:0] sv_model();
         bit signed [31:0] acc = '0;
         for (int k = 0; k < 64; k++)
             acc = acc + 32'(coeff[k] * hist[k]);
@@ -339,17 +385,35 @@ class fir_scoreboard extends uvm_scoreboard;
                 expect_q.delete();
                 check_q.delete();
                 n_since_reset = 0;
+                fir_ref_reset();
             end
-            FIR_COEFF:
+            FIR_COEFF: begin
                 coeff[tr.addr] = tr.data;
+                fir_ref_set_coeff(int'(tr.addr), int'(tr.data));
+            end
             FIR_SAMPLE: begin
+                bit [15:0] exp_cpp, exp_sv;
+                bit        primed;
                 for (int k = 63; k > 0; k--)
                     hist[k] = hist[k-1];
                 hist[0] = tr.data;
                 n_since_reset++;
                 n_sample++;
-                expect_q.push_back(golden());
-                check_q.push_back(n_since_reset >= 64);
+                exp_cpp = 16'(fir_ref_push(int'(tr.data)));
+                exp_sv  = sv_model();
+                primed  = (fir_ref_primed() != 0);
+                if (primed != (n_since_reset >= 64)) begin
+                    n_model_mismatch++;
+                    `uvm_error("MODEL", $sformatf("C++ primed=%0d but %0d samples since reset",
+                               primed, n_since_reset))
+                end
+                if (exp_cpp !== exp_sv) begin
+                    n_model_mismatch++;
+                    `uvm_error("MODEL", $sformatf("C++ model %04h vs SystemVerilog model %04h",
+                               exp_cpp, exp_sv))
+                end
+                expect_q.push_back(exp_cpp);
+                check_q.push_back(primed);
             end
             FIR_OUTPUT: begin
                 n_output++;
@@ -379,8 +443,8 @@ class fir_scoreboard extends uvm_scoreboard;
     endfunction
 
     function void report_phase(uvm_phase phase);
-        `uvm_info("SB", $sformatf("samples=%0d outputs=%0d checked=%0d skipped=%0d mismatches=%0d",
-                  n_sample, n_output, n_checked, n_skipped, n_mismatch), UVM_NONE)
+        `uvm_info("SB", $sformatf("samples=%0d outputs=%0d checked=%0d skipped=%0d mismatches=%0d model_mismatches=%0d",
+                  n_sample, n_output, n_checked, n_skipped, n_mismatch, n_model_mismatch), UVM_NONE)
     endfunction
 endclass
 
@@ -425,11 +489,35 @@ class fir_coverage extends uvm_subscriber #(fir_item);
         }
     endgroup
 
+    // Which busy states a reset interrupted. STORE and WAKE overlap only
+    // while the MAC power domain is waking up, so random traffic never resets
+    // there; VCS FSM coverage reported exactly those two arcs as missed.
+    covergroup cg_reset;
+        option.per_instance = 1;
+        cp_core: coverpoint tr.core_state {
+            bins in_store   = {2'd1};
+            bins in_compute = {2'd2};
+        }
+        cp_pmu: coverpoint tr.pmu_state {
+            bins in_wake = {2'd1};
+            bins in_on   = {2'd2};
+        }
+    endgroup
+
     function new(string name, uvm_component parent);
         super.new(name, parent);
         cg_sample = new();
         cg_coeff  = new();
         cg_output = new();
+        cg_reset  = new();
+    endfunction
+
+    function real worst();
+        real w = cg_sample.get_inst_coverage();
+        if (cg_coeff.get_inst_coverage()  < w) w = cg_coeff.get_inst_coverage();
+        if (cg_output.get_inst_coverage() < w) w = cg_output.get_inst_coverage();
+        if (cg_reset.get_inst_coverage()  < w) w = cg_reset.get_inst_coverage();
+        return w;
     endfunction
 
     function void write(fir_item t);
@@ -438,14 +526,15 @@ class fir_coverage extends uvm_subscriber #(fir_item);
             FIR_SAMPLE: cg_sample.sample();
             FIR_COEFF:  cg_coeff.sample();
             FIR_OUTPUT: cg_output.sample();
+            FIR_RESET:  if (t.states_known) cg_reset.sample();
             default: ;
         endcase
     endfunction
 
     function void report_phase(uvm_phase phase);
-        `uvm_info("COV", $sformatf("sample %0.1f%%  coeff %0.1f%%  output %0.1f%%",
+        `uvm_info("COV", $sformatf("sample %0.1f%%  coeff %0.1f%%  output %0.1f%%  reset %0.1f%%",
                   cg_sample.get_inst_coverage(), cg_coeff.get_inst_coverage(),
-                  cg_output.get_inst_coverage()), UVM_NONE)
+                  cg_output.get_inst_coverage(), cg_reset.get_inst_coverage()), UVM_NONE)
     endfunction
 endclass
 
@@ -481,9 +570,9 @@ class fir_uvm_test extends uvm_test;
         env = fir_env::type_id::create("env", this);
     endfunction
 
-    task automatic load_coeffs(bit random_taps);
+    task automatic load_coeffs(fir_coeff_seq::mode_e mode);
         fir_coeff_seq seq = fir_coeff_seq::type_id::create("coeff_seq");
-        seq.random_taps = random_taps;
+        seq.mode = mode;
         seq.start(env.agt.sqr);
     endtask
 
@@ -500,7 +589,7 @@ class fir_uvm_test extends uvm_test;
         seq.start(env.agt.sqr);
     endtask
 
-    // Wait for every accepted sample to come out (68-cycle latency each).
+    // Wait for every accepted sample to come out (69-cycle latency each).
     // Polled per clock: `wait` on a method call is not re-evaluated
     // consistently across simulators.
     task automatic drain();
@@ -521,7 +610,7 @@ class fir_uvm_test extends uvm_test;
 
         // Phase 1: triangular taps, fill the buffer, then an impulse. The
         // impulse response walks the coefficients out one output at a time.
-        load_coeffs(0);
+        load_coeffs(fir_coeff_seq::TRIANGLE);
         send(64, fir_sample_seq::ZEROS,   0);
         send(72, fir_sample_seq::IMPULSE, 0);
 
@@ -531,23 +620,51 @@ class fir_uvm_test extends uvm_test;
 
         // Phase 3: random signed taps, back-to-back random data. Reaches
         // negative outputs and the accumulator overflow corner.
-        load_coeffs(1);
+        load_coeffs(fir_coeff_seq::RANDOM);
         send(200, fir_sample_seq::RANDOM, 0);
+        drain();
+
+        // Phase 3b (coverage closure): negated taps, so every address,
+        // first and last included, holds a negative coefficient.
+        load_coeffs(fir_coeff_seq::NEG_TRIANGLE);
+        send(72, fir_sample_seq::RANDOM, 0);
 
         // Phase 4: reset in the middle of the run, reload, keep going.
         reset_dut();
-        load_coeffs(0);
+        load_coeffs(fir_coeff_seq::TRIANGLE);
         send(104, fir_sample_seq::RANDOM, 1);
+        drain();
+
+        // Phase 5 (coverage closure): reset while the core waits in STORE
+        // for the MAC power domain to wake (fir_core STORE, fir_pmu WAKE).
+        // Let the idle timeout switch PD_MAC off first. The driver returns
+        // from a sample one falling edge after it is accepted, and the wake
+        // takes 4 cycles, so the reset lands inside STORE/WAKE.
+        repeat (200) begin
+            if (env.agt.drv.vif.pmu_state == 2'd0) break;
+            @(posedge env.agt.drv.vif.clk);
+        end
+        if (env.agt.drv.vif.pmu_state != 2'd0)
+            `uvm_error("TEST", "PD_MAC did not switch off while idle")
+        send(1, fir_sample_seq::RANDOM, 0);
+        reset_dut();
+        send(72, fir_sample_seq::RANDOM, 0);
         drain();
 
         if (env.sb.n_mismatch != 0)
             `uvm_error("TEST", $sformatf("%0d output mismatches", env.sb.n_mismatch))
         else if (env.sb.n_checked < 300)
             `uvm_error("TEST", $sformatf("only %0d outputs were compared", env.sb.n_checked))
+        else if (env.sb.n_model_mismatch != 0)
+            `uvm_error("TEST", $sformatf("C++ and SystemVerilog models disagreed %0d times",
+                       env.sb.n_model_mismatch))
         else if (!env.agt.drv.vif.covers_ok())
             `uvm_error("TEST", "SVA covers (back-to-back, pointer wrap, negative, overflow) were not all hit")
+        else if (env.cov.worst() < 100.0)
+            `uvm_error("TEST", $sformatf("functional coverage not closed: lowest covergroup at %0.1f%%",
+                       env.cov.worst()))
         else
-            `uvm_info("PASS", $sformatf("UVM PASS fir: %0d outputs checked against the reference model",
+            `uvm_info("PASS", $sformatf("UVM PASS fir: %0d outputs checked against the C++ reference model (DPI-C); functional coverage 100%%",
                       env.sb.n_checked), UVM_NONE)
 
         phase.drop_objection(this);
@@ -571,6 +688,9 @@ module tb_fir_uvm;
         .coeff_we     (vif.coeff_we),
         .busy         (vif.busy)
     );
+
+    assign vif.core_state = dut.state;
+    assign vif.pmu_state  = dut.u_pmu.state;
 
     initial clk = 1'b0;
     always #5 clk = ~clk;

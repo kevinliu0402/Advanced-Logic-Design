@@ -42,3 +42,31 @@ run in Icarus Verilog for every version, read into PrimeTime as an RTL VCD.
   branch 96.4%, assertions 100% (`results/fir_uvm_coverage.txt`). The FSM
   transitions not hit are the reset arcs (WAKE -> OFF, STORE -> IDLE).
 - `./run_lint.sh`: Verilator `-Wall` clean.
+
+## C++ reference model (DPI-C) and coverage closure
+
+- `dpi/fir_ref_model.cpp`: the FIR as a C++ model (16x16 signed products,
+  32-bit wrapping accumulator, acc[30:15] output), exported through DPI-C
+  (`dpi/fir_ref_dpi_pkg.sv`).
+- `dpi/test_fir_ref_model.cpp`: standalone unit tests (impulse response,
+  full-scale wrap, -1.0 x -1.0, reset semantics, 5,000 random samples against
+  a direct 64-bit sum). Pass with `-Wall -Wextra -Werror` and the address and
+  undefined-behaviour sanitizers:
+  `c++ -std=c++17 -Wall -Wextra dpi/fir_ref_model.cpp dpi/test_fir_ref_model.cpp -o t && ./t`
+- `./run_sva.sh verilator`: every output is now compared against both the
+  SystemVerilog golden model in `sva/fir_core_sva.sv` and the C++ model. 540
+  outputs, all match both. A deliberately broken copy of the C++ model (output
+  slice off by one bit) is caught on the first compared output.
+- The UVM scoreboard uses the C++ model as its reference, with the
+  SystemVerilog model as a cross-check that must agree on every sample.
+- Coverage closure, aimed at the holes in the VCS run above:
+  - FSM: a directed phase resets the core while it waits in STORE for PD_MAC
+    to wake (fir_core STORE -> IDLE, fir_pmu WAKE -> OFF). In the SVA bench
+    both arcs are now hit (checked by `cov_reset_in_store` /
+    `cov_reset_in_wake`).
+  - Functional: new `cg_reset` covergroup (which states a reset
+    interrupted), and a negated-triangle tap load so every address,
+    including 0 and 63, gets a negative coefficient. The UVM test now fails
+    unless every covergroup is at 100%.
+  - **Not yet measured:** the updated UVM bench has not been compiled with
+    VCS, so the new code and functional coverage numbers are pending.
