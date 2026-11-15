@@ -74,4 +74,4 @@ FIR_RESULT fir_core.u_fir_core_sva.c_negative_out covered
 FIR_RESULT fir_core.u_fir_core_sva.c_acc_overflow covered
 FIR_RESULT fir_core.u_fir_core_sva.c_pd_off covered
 FIR_RESULT fir_core.u_fir_core_sva.c_wake_accept covered
-FIR_TIME 297s
+FIR_TIME 192s

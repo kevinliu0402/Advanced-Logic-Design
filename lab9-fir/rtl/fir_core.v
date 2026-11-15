@@ -314,6 +314,11 @@ module fir_core #(
                     // Update write pointer for next sample (circular buffer)
                     write_ptr        <= (write_ptr == LAST_TAP) ? {ADDR_WIDTH{1'b0}} : write_ptr + 1'b1;
                 end
+                // state is 2 bits and all four values are listed above, so
+                // this branch is unreachable; excluded from code coverage.
+                // VCS coverage off
+                default: ;
+                // VCS coverage on
             endcase
         end
     end

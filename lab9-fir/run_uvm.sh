@@ -19,8 +19,11 @@ cd "$OUT"
 COV_OPTS=()
 SIM_COV=()
 if [ "${COV:-0}" = "1" ]; then
-    echo "+tree tb_fir_uvm.dut" > cov_hier.cfg
-    COV_OPTS=(-cm line+cond+fsm+tgl+branch -cm_hier cov_hier.cfg)
+    # DUT only: the bound SVA checker sits under dut but is verification
+    # code, so it is excluded. -cm_noconst drops signals tied to a constant
+    # (the clock gate's scan-only test_en) from condition and toggle coverage.
+    printf '+tree tb_fir_uvm.dut\n-module fir_core_sva\n' > cov_hier.cfg
+    COV_OPTS=(-cm line+cond+fsm+tgl+branch -cm_hier cov_hier.cfg -cm_noconst)
     SIM_COV=(-cm line+cond+fsm+tgl+branch)
 fi
 vcs -sverilog -full64 ${COV_OPTS[@]+"${COV_OPTS[@]}"} \

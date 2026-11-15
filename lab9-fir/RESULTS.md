@@ -68,5 +68,20 @@ run in Icarus Verilog for every version, read into PrimeTime as an RTL VCD.
     interrupted), and a negated-triangle tap load so every address,
     including 0 and 63, gets a negative coefficient. The UVM test now fails
     unless every covergroup is at 100%.
-  - **Not yet measured:** the updated UVM bench has not been compiled with
-    VCS, so the new code and functional coverage numbers are pending.
+  - Code coverage is measured on the DUT only. The bound SVA checker sits
+    under `dut` but is verification code, so `-cm_hier` excludes it.
+    `-cm_noconst` drops the clock gate's scan-only `test_en`, which is tied
+    to 0. The two datapath `case` statements (fir_core, fir_pmu) decode all
+    four values of a 2-bit state, so their implicit default branch cannot be
+    reached; each now has an empty `default` inside
+    `// VCS coverage off/on`. Those are the only exclusions.
+- `COV=1 ./run_uvm.sh` on VCS U-2023.03-SP2-1: UVM PASS, 544 outputs checked
+  against the C++ model, 0 mismatches, 0 C++/SystemVerilog model
+  disagreements. Coverage closed: line, condition, toggle, FSM, branch,
+  assertion and covergroup coverage all 100%, 0 items not covered
+  (`results/fir_uvm_coverage.txt`; was condition 98.6%, toggle 99.4%,
+  FSM 83.3%, branch 96.4%, covergroups 98.15%).
+- `./run_sva.sh vcs` and `./run_sva.sh verilator`: SVA PASS, 540 outputs
+  match both models.
+- JasperGold re-run after the `default` change: same result as before,
+  36 proven, all covers reached (`formal/jasper/fir_results.txt`, 192 s).

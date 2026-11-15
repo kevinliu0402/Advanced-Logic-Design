@@ -84,6 +84,11 @@ module fir_pmu #(
                     state  <= OFF;
                     pwr_on <= 1'b0;
                 end
+                // All four 2-bit states are listed above, so this branch is
+                // unreachable; excluded from code coverage.
+                // VCS coverage off
+                default: ;
+                // VCS coverage on
             endcase
         end
     end
