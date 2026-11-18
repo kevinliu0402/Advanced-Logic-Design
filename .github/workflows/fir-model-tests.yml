@@ -1,0 +1,47 @@
+name: FIR C++ model unit tests
+
+# Builds and runs the unit tests for the C++ FIR reference model
+# (lab9-fir/dpi), the same model the UVM scoreboard calls over DPI-C.
+on:
+  push:
+    paths:
+      - "lab9-fir/dpi/**"
+      - ".github/workflows/fir-model-tests.yml"
+  pull_request:
+    paths:
+      - "lab9-fir/dpi/**"
+      - ".github/workflows/fir-model-tests.yml"
+  workflow_dispatch:
+
+jobs:
+  unit-tests:
+    name: ${{ matrix.cxx }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cxx: [g++, clang++]
+    defaults:
+      run:
+        working-directory: lab9-fir/dpi
+    env:
+      CXX: ${{ matrix.cxx }}
+      SRCS: fir_ref_model.cpp test_fir_ref_model.cpp
+      WARN: -std=c++17 -Wall -Wextra -Werror
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show compiler
+        run: $CXX --version
+
+      - name: Build with AddressSanitizer and UBSan
+        run: $CXX $WARN -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all $SRCS -o test_sanitized
+
+      - name: Run sanitized tests
+        run: ./test_sanitized
+
+      - name: Build optimized (-O2)
+        run: $CXX $WARN -O2 $SRCS -o test_release
+
+      - name: Run optimized tests
+        run: ./test_release
