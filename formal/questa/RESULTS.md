@@ -17,6 +17,13 @@ each port is assigned to the side that uses it.
 - Both mutants are reported as violations, so the clean result is not a setup
   that hides crossings.
 
+# Questa RDC: async FIFO
+
+`run_rdc.sh`: Questa RDC (`resetcheck`) with `wrst_n` and `rrst_n` as
+separate asynchronous resets (17 flops each). 2 checks: **0 violations,
+0 cautions**, 2 evaluations (the Gray pointers crossing between the two reset
+domains through their 2-flop synchronizers).
+
 # Questa PropCheck (formal): not licensed
 
 `run_fifo.sh` runs the same bound SVA as `../jasper/fifo.tcl` through
